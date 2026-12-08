@@ -64,7 +64,9 @@ export async function createWorktree(cwd: string, name: string): Promise<Worktre
 
 /** Keeps `.claude/worktrees/` out of `git status` without touching tracked files. */
 async function excludeWorktreeDir(repoRoot: string): Promise<void> {
-  const ignored = await tryGit(repoRoot, ["check-ignore", "-q", join(WORKTREE_DIR, "x")]);
+  // Git pathspecs and exclude patterns always use forward slashes, even on
+  // Windows where path.join produces backslashes.
+  const ignored = await tryGit(repoRoot, ["check-ignore", "-q", ".claude/worktrees/x"]);
   if (ignored !== undefined) return;
   const commonDir = await git(repoRoot, [
     "rev-parse",
@@ -72,7 +74,7 @@ async function excludeWorktreeDir(repoRoot: string): Promise<void> {
     "--git-common-dir",
   ]);
   const excludeFile = join(commonDir, "info", "exclude");
-  const line = `/${WORKTREE_DIR}/`;
+  const line = "/.claude/worktrees/";
   const current = await readFile(excludeFile, "utf8").catch(() => "");
   if (current.split("\n").includes(line)) return;
   await mkdir(join(commonDir, "info"), { recursive: true });
@@ -91,7 +93,15 @@ export async function finalizeWorktree(wt: Worktree): Promise<WorktreeOutcome> {
   const dirtyFiles = (status ?? "")
     .split("\n")
     .filter(Boolean)
-    .map((l) => l.slice(3));
+    .map((l) => {
+      // Porcelain v1: `XY path`, renames as `XY old -> new`, and paths with
+      // special characters C-quoted. Report the destination, unquoted.
+      const path = l.slice(3);
+      const renamed = path.includes(" -> ") ? path.split(" -> ").at(-1)! : path;
+      return renamed.startsWith('"') && renamed.endsWith('"')
+        ? renamed.slice(1, -1).replace(/\\(.)/g, "$1")
+        : renamed;
+    });
   const changedFiles = [...new Set([...committedFiles.split("\n").filter(Boolean), ...dirtyFiles])];
 
   const outcome = {

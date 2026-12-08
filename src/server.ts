@@ -360,7 +360,7 @@ export function createServer(config: Config): { mcp: McpServer; shutdown: () => 
       const defs = [...(await loadAgentDefinitions(cwd)).values()];
       const oc = await client();
       const agents = (await oc.agents(cwd)).filter(
-        (a) => a.mode !== "primary" || ["build", "plan"].includes(a.name),
+        (a) => !a.hidden && (a.mode !== "primary" || ["build", "plan"].includes(a.id)),
       );
       const jobs = runner.list();
       return text(
@@ -375,7 +375,7 @@ export function createServer(config: Config): { mcp: McpServer; shutdown: () => 
           "",
           "opencode agents (subagent_type):",
           ...agents.map(
-            (a) => `- ${a.name}${a.description ? `: ${a.description.split("\n")[0]}` : ""}`,
+            (a) => `- ${a.id}${a.description ? `: ${a.description.split("\n")[0]}` : ""}`,
           ),
           "",
           `Default model: ${config.defaultModel} · default permission mode: ${config.defaultPermissionMode}`,
@@ -392,12 +392,18 @@ export function createServer(config: Config): { mcp: McpServer; shutdown: () => 
 }
 
 function describePermission(job: Job, req: PermissionRequest): string {
-  const meta = req.metadata;
+  const meta = req.metadata ?? {};
   const detail =
     (typeof meta.command === "string" && `$ ${meta.command}`) ||
-    (typeof meta.filepath === "string" && meta.filepath) ||
-    (typeof meta.filePath === "string" && meta.filePath) ||
-    req.patterns.join(", ");
-  const diff = typeof meta.diff === "string" ? `\n\n${meta.diff.slice(0, 3000)}` : "";
-  return `opencode agent "${job.description}" (${job.model}) wants to use ${req.permission}:\n${detail}${diff}`;
+    req.resources.join(", ") ||
+    req.message ||
+    "";
+  // Edit/write requests carry the patch in metadata.files[].patch.
+  const files = Array.isArray(meta.files) ? (meta.files as { patch?: unknown }[]) : [];
+  const patch = files
+    .map((f) => (typeof f.patch === "string" ? f.patch : ""))
+    .filter(Boolean)
+    .join("\n");
+  const diff = patch ? `\n\n${patch.slice(0, 3000)}` : "";
+  return `opencode agent "${job.description}" (${job.model}) wants to use ${req.action}:\n${detail}${diff}`;
 }

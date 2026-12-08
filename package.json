@@ -1,8 +1,8 @@
 {
   "name": "opencode-subagent-mcp",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "mcpName": "io.github.sebstaq/opencode-subagent-mcp",
-  "description": "Run Claude Code subagents on cheaper opencode models (DeepSeek, opencode Go) via an MCP server, with native subagent parity",
+  "description": "Run Claude Code subagents on cheaper opencode v2 models (DeepSeek, opencode Go) via an MCP server, with native subagent parity. Windows, macOS and Linux.",
   "keywords": [
     "claude-code",
     "claude",
@@ -27,11 +27,12 @@
     "dist",
     "!dist/**/*.test.*",
     "!dist/**/*.map",
+    "scripts/launch.mjs",
     "README.md",
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json && chmod +x dist/index.js",
+    "build": "tsc -p tsconfig.json && node -e \"require('node:fs').chmodSync('dist/index.js',0o755)\"",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
@@ -47,8 +48,9 @@
   "license": "MIT",
   "packageManager": "pnpm@10.34.5",
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.30.1",
-    "zod": "^4.6.5"
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "ajv": "^8.20.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^24.19.0",

@@ -13,21 +13,50 @@ anywhere; the server only runs the subagents you delegate to it, on a private
 
 ## Install
 
-Requires Node 22+, git, and the [`opencode`](https://opencode.ai) CLI logged in to the
-providers you want (`opencode auth login`).
+Requires Node 22+, git, and **opencode v2** (the `@opencode/cli` package; tested with
+2.4.5) logged in to the providers you want (`opencode auth login`, or `/connect` inside
+opencode for opencode Go). The v1 line (`opencode-ai`, 1.x) speaks a different server API
+and is rejected with an upgrade message.
 
-As a Claude Code plugin (also adds a skill that tells Claude when to delegate to opencode):
+```sh
+npm install -g @opencode/cli
+opencode --version   # opencode v2.x
+```
+
+On native Windows that npm install is the supported route (the package-manager installs
+cover macOS/Linux/WSL). If you previously installed v1, remove it first — both packages
+ship an `opencode` command, and whichever wins on PATH is the one that runs:
+
+```powershell
+npm uninstall -g opencode-ai
+npm install -g @opencode/cli
+opencode --version
+```
+
+As a Claude Code plugin (also adds a skill that tells Claude when to delegate to opencode).
+The plugin launches the server through a small Node script, so this works the same on
+Windows, macOS and Linux:
 
 ```sh
 claude plugin marketplace add sebstaq/opencode-subagent-mcp
 claude plugin install opencode-subagent-mcp@sebstaq-opencode
 ```
 
-Or as a plain MCP server:
+Or as a plain MCP server. On macOS/Linux/WSL:
 
 ```sh
-claude mcp add -s user opencode -- npx -y opencode-subagent-mcp@0.1.4
+claude mcp add -s user opencode -- npx -y opencode-subagent-mcp@0.2.0
 ```
+
+On native Windows, `npx` is a `.cmd` shim that Claude Code cannot spawn directly
+(`spawn npx ENOENT`), so route it through `cmd /c`:
+
+```powershell
+claude mcp add -s user opencode -- cmd /c npx -y opencode-subagent-mcp@0.2.0
+```
+
+Check it connected with `claude mcp list` (or `/mcp` in a session). User-scope servers are
+stored in `~/.claude.json` (`%USERPROFILE%\.claude.json` on Windows).
 
 ## What it runs and sends
 
@@ -70,27 +99,29 @@ store.
 
 ## Parity with native subagents
 
-| Native behaviour                                           | Here                                                                                                                                                                                       |
-| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Fresh context, only the final message comes back           | Same. Long output is truncated (`maxResultChars`) with the full text written to a file                                                                                                     |
-| Runs in the project directory                              | Same (cwd from MCP roots, then `CLAUDE_PROJECT_DIR`, then the server's cwd)                                                                                                                |
-| `isolation: worktree`                                      | Same layout (`.claude/worktrees/<name>`, branch `worktree-<name>`, based on the default branch). Removed when unchanged, kept with commit/file summary otherwise. Outside paths are denied |
-| Permission prompts surface in the main session             | opencode `ask` rules are shown as MCP elicitation dialogs (allow once / always / deny, with optional feedback)                                                                             |
-| Permission modes                                           | `default`, `acceptEdits`, `auto`, `bypassPermissions`, `plan` mapped to opencode rules; your Claude `permissions.allow/ask/deny` from user, project and local settings apply               |
-| Background agents with completion notification             | Claude Code moves long MCP calls to the background automatically and notifies when they finish; `run_in_background` + `wait` for explicit control                                          |
-| Resume with full history                                   | `send_message` (also works for agents from earlier sessions or after a restart, since opencode persists them)                                                                              |
-| `.claude/agents/*.md` definitions                          | Used via `subagent_type`: prompt, `tools`, `disallowedTools`, `permissionMode`, `maxTurns`, `effort`, `isolation`. `model` applies only when it is an opencode `provider/model`            |
-| `maxTurns` returns partial output                          | Same; status `max_turns`, resumable                                                                                                                                                        |
-| Progress in the UI                                         | Tool calls are sent as MCP progress notifications                                                                                                                                          |
-| Subagents cannot spawn subagents or ask the user questions | opencode's `task` and `question` tools are disabled                                                                                                                                        |
-| Structured output                                          | `output_schema` (JSON Schema) → opencode structured output, returned as `structuredContent`                                                                                                |
+| Native behaviour                                           | Here                                                                                                                                                                                                                                                    |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Fresh context, only the final message comes back           | Same. Long output is truncated (`maxResultChars`) with the full text written to a file                                                                                                                                                                  |
+| Runs in the project directory                              | Same (cwd from MCP roots, then `CLAUDE_PROJECT_DIR`, then the server's cwd)                                                                                                                                                                             |
+| `isolation: worktree`                                      | Same layout (`.claude/worktrees/<name>`, branch `worktree-<name>`, based on the default branch). Removed when unchanged, kept with commit/file summary otherwise. Outside paths are denied                                                              |
+| Permission prompts surface in the main session             | opencode `ask` rules are shown as MCP elicitation dialogs (allow once / always / deny, with optional feedback)                                                                                                                                          |
+| Permission modes                                           | `default`, `acceptEdits`, `auto`, `bypassPermissions`, `plan` mapped to opencode rules; your Claude `permissions.allow/ask/deny` from user, project and local settings apply                                                                            |
+| Background agents with completion notification             | Claude Code moves long MCP calls to the background automatically and notifies when they finish; `run_in_background` + `wait` for explicit control                                                                                                       |
+| Resume with full history                                   | `send_message` (also works for agents from earlier sessions or after a restart, since opencode persists them)                                                                                                                                           |
+| `.claude/agents/*.md` definitions                          | Used via `subagent_type`: prompt, `tools`, `disallowedTools`, `permissionMode`, `maxTurns`, `effort`, `isolation`. `model` applies only when it is an opencode `provider/model`                                                                         |
+| `maxTurns` returns partial output                          | Same; status `max_turns`, resumable                                                                                                                                                                                                                     |
+| Progress in the UI                                         | Tool calls are sent as MCP progress notifications                                                                                                                                                                                                       |
+| Subagents cannot spawn subagents or ask the user questions | opencode's `subagent` and `question` tools are disabled                                                                                                                                                                                                 |
+| Structured output                                          | `output_schema` (JSON Schema) → schema in the prompt, answer parsed and validated, one automatic repair turn on mismatch, returned as `structuredContent` (opencode v2 dropped native structured output, so this is best-effort, not provider-enforced) |
 
 Known gaps: agents do not appear in Claude Code's `/tasks` agent view; there is no
 fork-with-parent-context; the Workflow tool's `agent()` cannot target them; `auto` mode has no
 safety classifier (it allows everything, including paths outside the project, except rules
 you configured and a fixed list of destructive commands that ask: `rm -r`/`-rf`, `git push
 --force`, `git reset --hard`, `git clean -f`, `git restore`/`git checkout --`, `curl | sh`,
-`sudo`, `chmod -R`/`chown -R`, `dd`, `mkfs`, `npm`/`pnpm publish`; opencode matches each
+`sudo`, `chmod -R`/`chown -R`, `dd`, `mkfs`, `npm`/`pnpm publish`, and the Windows
+equivalents (`Remove-Item -Recurse`/`-Force`, `rmdir /s`, `del /s`, `format`, `reg delete`,
+`... | iex`, `diskpart`, `shutdown`); opencode matches each
 command in a chain separately); the parent's permission mode is not visible to MCP servers, so
 the default comes from config; hooks, skills preloading, `memory` and per-agent MCP servers are not mapped.
 
@@ -102,7 +133,9 @@ your global `~/.claude/CLAUDE.md`.
 
 ## Configuration
 
-Optional `~/.config/opencode-subagent-mcp/config.json` (or `$OPENCODE_SUBAGENT_CONFIG`):
+Optional `~/.config/opencode-subagent-mcp/config.json` (on Windows:
+`%USERPROFILE%\.config\opencode-subagent-mcp\config.json`, or
+`%APPDATA%\opencode-subagent-mcp\config.json`; or `$OPENCODE_SUBAGENT_CONFIG` anywhere):
 
 ```json
 {
@@ -115,23 +148,47 @@ Optional `~/.config/opencode-subagent-mcp/config.json` (or `$OPENCODE_SUBAGENT_C
 }
 ```
 
-`OPENCODE_SUBAGENT_MODEL` and `OPENCODE_SUBAGENT_MODE` override the first two. `pure` starts
-opencode without external plugins.
+`OPENCODE_SUBAGENT_MODEL` and `OPENCODE_SUBAGENT_MODE` override the first two. Model names
+are `provider/model`, optionally with a variant: `provider/model#variant` (`effort` sets the
+variant per call). `pure` asks opencode to run without external plugins (opencode v2 has no
+`--pure` serve flag, so this is passed as `OPENCODE_PURE=1`, best effort). `opencodeBin` can
+be an absolute path if `opencode` is not on the PATH Claude Code sees — on Windows the
+`.cmd` shim from an npm install is handled automatically.
 
 ## How it works
 
-On first use the server starts `opencode serve` on a random loopback port with a random
-password, subscribes to its event stream, and drives one opencode session per agent
-(agent id = session id). Permission requests from opencode are answered through MCP
-elicitation. The opencode process is stopped with the MCP server; leftovers from crashed
-servers are reaped on the next start.
+On first use the server checks `opencode --version` (v2 required), starts a private
+`opencode serve` on a random loopback port with a random password, subscribes to its event
+stream, and drives one opencode session per agent (agent id = session id). Permission
+requests from opencode are answered through MCP elicitation. The opencode process tree is
+stopped with the MCP server (on Windows via `taskkill /T`, fast enough for Claude Code's
+stdin-close shutdown); leftovers from crashed servers are reaped on the next start, after
+verifying the recorded pid is still an `opencode serve` on the recorded port.
+
+## Troubleshooting
+
+- **`spawn npx ENOENT` / server fails to connect on Windows** — you registered the plain
+  MCP server with bare `npx`. Re-add it with `cmd /c npx ...` (see Install), or use the
+  plugin, which handles this itself.
+- **`opencode 1.x is the v1 line`** — a v1 `opencode-ai` install is winning on PATH.
+  `npm uninstall -g opencode-ai`, then `npm install -g @opencode/cli`, and check
+  `opencode --version` in a fresh terminal.
+- **`opencode binary "opencode" not found on PATH`** — Claude Code was started from an
+  environment without your npm global bin on PATH. Restart it from a terminal where
+  `opencode --version` works, or set `opencodeBin` in the config to the absolute path.
+- **Model unavailable / provider errors** — the model name is wrong or its provider is not
+  logged in. `opencode models` lists what your logins can use; `opencode auth login` adds
+  one (opencode Go connects via `/connect` inside opencode).
 
 ## Development
 
 ```sh
 pnpm check   # typecheck, lint, format check, unit tests
-pnpm smoke [provider/model]   # end-to-end run against a real model in a temp repo
+pnpm smoke   # end-to-end run against a local mock model in a temp repo (needs opencode v2)
+pnpm smoke opencode-go/deepseek-v4.1-flash   # same, against a real model/login
 ```
+
+CI runs the checks on Ubuntu, Windows and macOS.
 
 ## License
 

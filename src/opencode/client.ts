@@ -1,23 +1,17 @@
+import type { ModelRef } from "../config.js";
 import type { PermissionRule } from "../permissions.js";
 
-/** opencode's per-session run state; `retry` means it is backing off after a provider error. */
-export type SessionStatus =
-  | { type: "idle" }
-  | { type: "busy" }
-  | {
-      type: "retry";
-      attempt?: number;
-      message?: string;
-      /** Epoch ms of the next attempt. */
-      next?: number;
-      /** Set for errors that need the user, such as an exhausted subscription limit. */
-      action?: { reason?: string };
-    };
+/**
+ * Minimal typed client for the opencode v2 HTTP API (`/api/...`), verified
+ * against opencode 2.4.5. v1 (`opencode-ai`) speaks a different API and is
+ * rejected at server start; see `startOpencodeServer`.
+ */
 
 export interface OpencodeEvent {
-  directory?: string;
   type: string;
-  properties: Record<string, unknown>;
+  /** Event payload; v2 calls this `data` (v1 used `properties`). */
+  data: Record<string, unknown>;
+  location?: { directory?: string };
 }
 
 export interface TokenUsage {
@@ -27,61 +21,81 @@ export interface TokenUsage {
   cache: { read: number; write: number };
 }
 
-export interface MessageInfo {
-  id: string;
-  sessionID: string;
-  role: "user" | "assistant";
-  time?: { created: number; completed?: number };
-  cost?: number;
-  tokens?: TokenUsage;
-  finish?: string;
-  modelID?: string;
-  providerID?: string;
-  structured?: unknown;
-  error?: { name: string; data?: { message?: string } };
+export interface StructuredError {
+  type: string;
+  message: string;
+  status?: number;
+  retryAfterMs?: number;
 }
 
-export interface MessagePart {
+export type MessageContent =
+  | { type: "text"; text: string }
+  | { type: "reasoning"; text?: string }
+  | {
+      type: "tool";
+      id: string;
+      name: string;
+      state: {
+        status: string;
+        input?: Record<string, unknown>;
+        error?: StructuredError;
+        metadata?: Record<string, unknown>;
+      };
+    };
+
+export interface SessionMessage {
   id: string;
   type: string;
+  time: { created: number; completed?: number };
+  /** User/synthetic messages. */
   text?: string;
-  synthetic?: boolean;
-  tool?: string;
-  state?: { status: string; title?: string; input?: Record<string, unknown> };
-  reason?: string;
-}
-
-export interface MessageWithParts {
-  info: MessageInfo;
-  parts: MessagePart[];
+  /** Assistant messages. */
+  agent?: string;
+  model?: ModelRef;
+  content?: MessageContent[];
+  finish?: string;
+  cost?: number;
+  tokens?: TokenUsage;
+  error?: StructuredError;
+  /** Idle marker messages: how the last run ended. */
+  outcome?: "succeeded" | "failed" | "interrupted";
+  metadata?: Record<string, unknown>;
 }
 
 export interface SessionInfo {
   id: string;
-  directory: string;
-  title: string;
   parentID?: string;
-  cost?: number;
-  tokens?: TokenUsage;
+  agent?: string;
+  model?: ModelRef;
+  cost: number;
+  tokens: TokenUsage;
+  outcome?: "succeeded" | "failed" | "interrupted";
+  time: { created: number; updated: number; busy?: number; idle?: number };
+  title?: string;
+  metadata?: Record<string, unknown>;
+  permissions?: PermissionRule[];
+  location: { directory: string };
 }
 
 export interface AgentInfo {
+  id: string;
   name: string;
-  mode: string;
+  mode: "subagent" | "primary" | "all";
   description?: string;
+  hidden: boolean;
+  permissions: PermissionRule[];
 }
 
-export interface PromptBody {
-  parts: { type: "text"; text: string }[];
-  model?: { providerID: string; modelID: string };
+export interface CreateSessionBody {
+  title?: string;
   agent?: string;
-  system?: string;
-  variant?: string;
-  tools?: Record<string, boolean>;
-  format?: { type: "json_schema"; schema: Record<string, unknown>; retryCount?: number };
+  model?: ModelRef;
+  location: { directory: string };
+  permissions?: PermissionRule[];
+  metadata?: Record<string, unknown>;
+  parentID?: string;
 }
 
-/** Minimal typed client for the parts of the opencode HTTP API this server uses. */
 export class OpencodeClient {
   private readonly auth: string;
 
@@ -95,10 +109,9 @@ export class OpencodeClient {
   private async request<T>(
     method: string,
     path: string,
-    opts: { directory?: string; query?: Record<string, string>; body?: unknown } = {},
+    opts: { query?: Record<string, string>; body?: unknown } = {},
   ): Promise<T> {
     const url = new URL(path, this.baseUrl);
-    if (opts.directory) url.searchParams.set("directory", opts.directory);
     for (const [k, v] of Object.entries(opts.query ?? {})) url.searchParams.set(k, v);
     const res = await fetch(url, {
       method,
@@ -113,82 +126,116 @@ export class OpencodeClient {
     return (text ? JSON.parse(text) : undefined) as T;
   }
 
-  health(): Promise<{ healthy: boolean; version: string }> {
-    return this.request("GET", "/global/health");
+  /** Server version/pid. Unlike most v2 routes this one has no `data` envelope. */
+  info(): Promise<{ version: string; pid: number }> {
+    return this.request("GET", "/api/info");
   }
 
-  createSession(
-    directory: string,
-    body: { title: string; permission: PermissionRule[]; parentID?: string },
-  ): Promise<SessionInfo> {
-    return this.request("POST", "/session", { directory, body });
+  async createSession(body: CreateSessionBody): Promise<SessionInfo> {
+    const res = await this.request<{ data: SessionInfo }>("POST", "/api/session", { body });
+    return res.data;
   }
 
-  getSession(sessionID: string): Promise<SessionInfo> {
-    return this.request("GET", `/session/${sessionID}`);
+  async getSession(sessionID: string): Promise<SessionInfo> {
+    const res = await this.request<{ data: SessionInfo }>(
+      "GET",
+      `/api/session/${encodeURIComponent(sessionID)}`,
+    );
+    return res.data;
   }
 
-  promptAsync(directory: string, sessionID: string, body: PromptBody): Promise<void> {
-    return this.request("POST", `/session/${sessionID}/prompt_async`, { directory, body });
-  }
-
-  abort(directory: string, sessionID: string): Promise<boolean> {
-    return this.request("POST", `/session/${sessionID}/abort`, { directory });
-  }
-
-  messages(directory: string, sessionID: string, limit?: number): Promise<MessageWithParts[]> {
-    return this.request("GET", `/session/${sessionID}/message`, {
-      directory,
-      ...(limit && { query: { limit: String(limit) } }),
+  /** Replaces the session's permission rules (used when resuming after a restart). */
+  async setPermissions(sessionID: string, permissions: PermissionRule[]): Promise<void> {
+    await this.request("PATCH", `/api/session/${encodeURIComponent(sessionID)}`, {
+      body: { permissions },
     });
   }
 
   /**
-   * The newest messages, oldest first. opencode 1.18 fails to serialize user messages that
-   * carry a json_schema `format`, so when a page includes one we shrink the page until it
-   * only holds assistant messages (opencode#26929, #40169).
+   * Attaches a durable instruction entry (the Claude agent definition prompt).
+   * v2 prompts have no `system` field; entries are announced to the model as
+   * context at the next step boundary.
    */
-  async recentMessages(
-    directory: string,
-    sessionID: string,
-    limit = 50,
-  ): Promise<MessageWithParts[]> {
-    for (let n = limit; ; n = Math.floor(n / 2)) {
-      try {
-        return await this.messages(directory, sessionID, n);
-      } catch (err) {
-        if (n <= 1) throw err;
-      }
-    }
+  async setInstructions(sessionID: string, key: string, value: string): Promise<void> {
+    await this.request(
+      "PUT",
+      `/api/experimental/session/${encodeURIComponent(sessionID)}/instructions/entries/${encodeURIComponent(key)}`,
+      { body: { value } },
+    );
   }
 
-  status(directory: string): Promise<Record<string, SessionStatus>> {
-    return this.request("GET", "/session/status", { directory });
-  }
-
-  agents(directory: string): Promise<AgentInfo[]> {
-    return this.request("GET", "/agent", { directory });
-  }
-
-  toolIds(directory: string): Promise<string[]> {
-    return this.request("GET", "/experimental/tool/ids", { directory });
-  }
-
-  replyPermission(
-    directory: string,
-    requestID: string,
-    reply: "once" | "always" | "reject",
-    message?: string,
-  ): Promise<boolean> {
-    return this.request("POST", `/permission/${requestID}/reply`, {
-      directory,
-      body: { reply, ...(message && { message }) },
+  /** Queues a user message and starts the agent; returns once queued, not when done. */
+  async prompt(sessionID: string, text: string): Promise<void> {
+    await this.request("POST", `/api/session/${encodeURIComponent(sessionID)}/prompt`, {
+      body: { text },
     });
   }
 
+  async interrupt(sessionID: string): Promise<boolean> {
+    const res = await this.request<{ interrupted: boolean }>(
+      "POST",
+      `/api/session/${encodeURIComponent(sessionID)}/interrupt`,
+    );
+    return res.interrupted;
+  }
+
+  /** The newest messages, oldest first. */
+  async recentMessages(sessionID: string, limit = 50): Promise<SessionMessage[]> {
+    const res = await this.request<{ data: SessionMessage[] }>(
+      "GET",
+      `/api/session/${encodeURIComponent(sessionID)}/message`,
+      { query: { limit: String(limit), order: "desc" } },
+    );
+    return res.data.toReversed();
+  }
+
+  /** Sessions whose agent is running right now in this server process. */
+  async activeSessions(): Promise<Set<string>> {
+    const res = await this.request<{ data: Record<string, { type: string }> }>(
+      "GET",
+      "/api/session/active",
+    );
+    return new Set(Object.keys(res.data));
+  }
+
   /**
-   * Streams `/global/event` until `signal` aborts, reconnecting on failure.
+   * Agents registered for a directory. A freshly started server answers with
+   * an empty list until location services finish booting, so callers that
+   * need the real list should retry while it is empty.
+   */
+  async agents(directory: string): Promise<AgentInfo[]> {
+    const res = await this.request<{ data: AgentInfo[] }>("GET", "/api/agent", {
+      query: { "location[directory]": directory },
+    });
+    return res.data;
+  }
+
+  async replyPermission(
+    sessionID: string,
+    requestID: string,
+    decision: "once" | "always" | "reject",
+    message?: string,
+  ): Promise<void> {
+    await this.request(
+      "POST",
+      `/api/session/${encodeURIComponent(sessionID)}/permission/${encodeURIComponent(requestID)}/reply`,
+      { body: { decision, ...(message && { message }) } },
+    );
+  }
+
+  /** Dismisses a pending form (e.g. a `question` tool call) so the session unblocks. */
+  async cancelForm(sessionID: string, formID: string): Promise<void> {
+    await this.request(
+      "DELETE",
+      `/api/session/${encodeURIComponent(sessionID)}/form/${encodeURIComponent(formID)}`,
+    );
+  }
+
+  /**
+   * Streams `/api/event` until `signal` aborts, reconnecting on failure.
    * `onConnect` fires after each (re)connect so callers can resync missed state.
+   * The stream is volatile by contract: events during a disconnect are lost,
+   * which is why the runner also polls `activeSessions`.
    */
   async streamEvents(
     onEvent: (event: OpencodeEvent) => void,
@@ -197,7 +244,7 @@ export class OpencodeClient {
   ): Promise<void> {
     while (!signal.aborted) {
       try {
-        const res = await fetch(new URL("/global/event", this.baseUrl), {
+        const res = await fetch(new URL("/api/event", this.baseUrl), {
           headers: { authorization: this.auth, accept: "text/event-stream" },
           signal,
         });
@@ -207,12 +254,13 @@ export class OpencodeClient {
         let buffer = "";
         for await (const chunk of res.body) {
           buffer += decoder.decode(chunk as Uint8Array, { stream: true });
-          let sep: number;
-          while ((sep = buffer.indexOf("\n\n")) !== -1) {
-            const frame = buffer.slice(0, sep);
-            buffer = buffer.slice(sep + 2);
+          // SSE frames are separated by a blank line; tolerate CRLF too.
+          let match: RegExpExecArray | null;
+          while ((match = /\r?\n\r?\n/.exec(buffer)) !== null) {
+            const frame = buffer.slice(0, match.index);
+            buffer = buffer.slice(match.index + match[0].length);
             const data = frame
-              .split("\n")
+              .split(/\r?\n/)
               .filter((l) => l.startsWith("data:"))
               .map((l) => l.slice(5).trimStart())
               .join("\n");
@@ -237,12 +285,10 @@ function parseEvent(data: string): OpencodeEvent | undefined {
     return undefined;
   }
   const obj = raw as {
-    directory?: string;
-    payload?: { type?: string; properties?: Record<string, unknown> };
     type?: string;
-    properties?: Record<string, unknown>;
+    data?: Record<string, unknown>;
+    location?: { directory?: string };
   };
-  const payload = obj.payload ?? obj;
-  if (typeof payload.type !== "string") return undefined;
-  return { directory: obj.directory, type: payload.type, properties: payload.properties ?? {} };
+  if (typeof obj.type !== "string") return undefined;
+  return { type: obj.type, data: obj.data ?? {}, location: obj.location };
 }

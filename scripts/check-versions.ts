@@ -12,15 +12,14 @@ const expect = (label: string, actual: unknown): void => {
   if (actual !== version) errors.push(`${label}: expected ${version}, found ${String(actual)}`);
 };
 
-const plugin = json(".claude-plugin/plugin.json") as {
-  version: string;
-  mcpServers: Record<string, { args: string[] }>;
-};
+const plugin = json(".claude-plugin/plugin.json") as { version: string };
 expect(".claude-plugin/plugin.json version", plugin.version);
-for (const [name, server] of Object.entries(plugin.mcpServers)) {
-  const pin = server.args.find((arg) => arg.startsWith("opencode-subagent-mcp@"));
-  expect(`.claude-plugin/plugin.json mcpServers.${name} pin`, pin?.split("@")[1]);
-}
+
+// The plugin launches the published package through scripts/launch.mjs
+// (a bare `npx` command cannot spawn on native Windows), so the version pin
+// lives there instead of in the plugin manifest.
+const launcherPin = /opencode-subagent-mcp@(\d+\.\d+\.\d+)/.exec(read("scripts/launch.mjs"));
+expect("scripts/launch.mjs pin", launcherPin?.[1]);
 
 const server = json("server.json") as { version: string; packages: { version: string }[] };
 expect("server.json version", server.version);

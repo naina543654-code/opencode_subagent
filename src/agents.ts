@@ -19,32 +19,45 @@ export interface AgentDefinition {
   isolation?: "worktree";
 }
 
-/** Claude Code tool names mapped to opencode tool ids. */
+/** Claude Code tool names mapped to opencode v2 tool ids. */
 const TOOL_MAP: Record<string, string[]> = {
-  Bash: ["bash"],
+  Bash: ["shell"],
+  PowerShell: ["shell"],
   Read: ["read"],
-  Edit: ["edit", "apply_patch"],
-  MultiEdit: ["edit", "apply_patch"],
+  Edit: ["edit"],
+  MultiEdit: ["edit"],
   Write: ["write"],
   NotebookEdit: ["edit"],
   Glob: ["glob"],
   Grep: ["grep"],
-  LS: ["list"],
+  LS: ["glob", "read"],
   WebFetch: ["webfetch"],
-  WebSearch: ["websearch", "codesearch"],
+  WebSearch: ["websearch"],
   TodoWrite: ["todowrite", "todoread"],
-  Agent: ["task"],
-  Task: ["task"],
+  Agent: ["subagent"],
+  Task: ["subagent"],
   Skill: ["skill"],
+  AskUserQuestion: ["question"],
 };
 
-/** Accepts Claude tool names (`Bash`, `Bash(git *)`) or opencode ids (`bash`); returns opencode ids. */
+/** Legacy opencode v1 tool ids users may still write, mapped to their v2 names. */
+const LEGACY_TOOL_IDS: Record<string, string> = {
+  bash: "shell",
+  task: "subagent",
+  apply_patch: "edit",
+  patch: "edit",
+  multiedit: "edit",
+  codesearch: "websearch",
+  list: "glob",
+};
+
+/** Accepts Claude tool names (`Bash`, `Bash(git *)`) or opencode ids (`shell`); returns v2 ids. */
 export function toOpencodeTools(names: string[]): string[] {
   const out = new Set<string>();
   for (const raw of names) {
     const name = raw.replace(/\(.*\)$/, "").trim();
     if (!name) continue;
-    for (const id of TOOL_MAP[name] ?? [name]) out.add(id);
+    for (const id of TOOL_MAP[name] ?? [LEGACY_TOOL_IDS[name] ?? name]) out.add(id);
   }
   return [...out];
 }

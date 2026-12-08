@@ -1,17 +1,17 @@
 import { randomBytes } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { Ajv2020 } from "ajv/dist/2020.js";
 import type { AgentDefinition } from "./agents.js";
 import { toOpencodeTools } from "./agents.js";
-import { parseModel, type Config } from "./config.js";
+import { parseModel, type Config, type ModelRef } from "./config.js";
 import type {
-  MessageWithParts,
   OpencodeClient,
   OpencodeEvent,
-  PromptBody,
   SessionInfo,
-  SessionStatus,
+  SessionMessage,
+  StructuredError,
 } from "./opencode/client.js";
 import { buildRuleset, loadClaudePermissions, type PermissionMode } from "./permissions.js";
 import {
@@ -26,12 +26,15 @@ const MAX_RETRY_BACKOFF_MS = 2 * 60_000;
 
 export type JobStatus = "running" | "completed" | "failed" | "stopped" | "max_turns";
 
+/** A pending opencode v2 permission request (`permission.asked` event data). */
 export interface PermissionRequest {
   id: string;
-  permission: string;
-  patterns: string[];
-  metadata: Record<string, unknown>;
-  always: string[];
+  sessionID: string;
+  action: string;
+  resources: string[];
+  save?: string[];
+  metadata?: Record<string, unknown>;
+  message?: string;
 }
 
 export type PermissionReply = { reply: "once" | "always" | "reject"; message?: string };
@@ -82,11 +85,44 @@ export interface StartOptions {
 }
 
 /** Tools subagents never get, matching native behaviour (no nested agents, no user questions). */
-const ALWAYS_DISABLED = ["task", "question"];
+const ALWAYS_DISABLED = ["subagent", "question"];
+
+/**
+ * Tool ids opencode v2 presents to the model, used to turn a Claude-style
+ * allowlist into deny rules (v2 has no tool-list endpoint). `execute` is
+ * opencode's code-mode tool; it is denied under an allowlist unless listed,
+ * since code mode can call other tools.
+ */
+const KNOWN_TOOL_IDS = [
+  "edit",
+  "write",
+  "shell",
+  "read",
+  "glob",
+  "grep",
+  "webfetch",
+  "websearch",
+  "skill",
+  "subagent",
+  "question",
+  "execute",
+  "browser",
+];
 
 /** Error for an agent adopted from disk whose last run never finished (the server restarted). */
 const INTERRUPTED =
   'interrupted: the MCP server restarted while this agent was running. Continue it with send_message (e.g. "continue").';
+
+/** Session metadata key under which this server records how to adopt the agent later. */
+const METADATA_KEY = "opencode-subagent-mcp";
+
+interface JobMetadata {
+  description?: string;
+  model?: string;
+  permissionMode?: PermissionMode;
+  repoCwd?: string;
+  worktree?: Worktree;
+}
 
 export class Job {
   readonly id: string;
@@ -106,7 +142,10 @@ export class Job {
   hitMaxTurns = false;
   stopped = false;
   lastError?: string;
-  readonly seenParts = new Set<string>();
+  schema?: Record<string, unknown>;
+  schemaRetryUsed = false;
+  readonly seenSteps = new Set<string>();
+  readonly toolNames = new Map<string, string>();
   private settle!: (r: RunResult) => void;
   done!: Promise<RunResult>;
 
@@ -116,7 +155,6 @@ export class Job {
     public directory: string,
     readonly model: string,
     readonly permissionMode: PermissionMode,
-    readonly prompt: Omit<PromptBody, "parts">,
     readonly ruleset: ReturnType<typeof buildRuleset>,
     public worktree?: Worktree,
     readonly repoCwd?: string,
@@ -131,7 +169,9 @@ export class Job {
     this.hitMaxTurns = false;
     this.stopped = false;
     this.lastError = undefined;
+    this.schemaRetryUsed = false;
     this.finishedAt = undefined;
+    this.seenSteps.clear();
     this.done = new Promise((resolve) => (this.settle = resolve));
   }
 
@@ -148,6 +188,7 @@ export class Runner {
   /** Session id (including opencode child sessions) → owning job. */
   private readonly owners = new Map<string, Job>();
   private readonly handledPermissions = new Set<string>();
+  private readonly handledForms = new Set<string>();
   private readonly finalizing = new Set<string>();
   private poller?: NodeJS.Timeout;
 
@@ -174,17 +215,23 @@ export class Runner {
     const isolation = opts.isolation ?? def?.isolation;
     const mode = opts.permissionMode ?? def?.permissionMode ?? this.config.defaultPermissionMode;
     const model = opts.model ?? def?.model ?? this.config.defaultModel;
+    const modelRef = parseModel(model);
+    const effort = opts.effort ?? def?.effort;
+    if (effort) modelRef.variant = effort;
+    const agent = opts.opencodeAgent ?? "general";
 
     const worktree = isolation
       ? await createWorktree(opts.cwd, `agent-${randomBytes(4).toString("hex")}`)
       : undefined;
     const directory = worktree?.cwd ?? opts.cwd;
 
+    await this.assertAgentExists(oc, directory, agent);
+
     const ruleset = buildRuleset({
       mode,
       claude: await loadClaudePermissions(worktree?.repoRoot ?? opts.cwd),
       isolated: Boolean(worktree),
-      disallowedTools: await this.deniedPermissions(oc, directory, {
+      disallowedTools: this.deniedPermissions({
         allow: opts.tools ?? def?.tools,
         deny: [...(def?.disallowedTools ?? []), ...(opts.disallowedTools ?? [])],
       }),
@@ -199,35 +246,68 @@ export class Runner {
       .filter(Boolean)
       .join("\n\n");
 
-    const session = await oc.createSession(directory, {
-      title: opts.description,
-      permission: ruleset,
-    });
-    const prompt: Omit<PromptBody, "parts"> = {
-      model: parseModel(model),
-      agent: opts.opencodeAgent ?? "general",
-      ...(system && { system }),
-      ...((opts.effort ?? def?.effort) && { variant: opts.effort ?? def?.effort }),
-      ...(opts.schema && {
-        format: { type: "json_schema" as const, schema: opts.schema, retryCount: 2 },
-      }),
+    const metadata: JobMetadata = {
+      description: opts.description,
+      model,
+      permissionMode: mode,
+      repoCwd: opts.cwd,
+      ...(worktree && { worktree }),
     };
+    const session = await oc.createSession({
+      title: opts.description,
+      agent,
+      model: modelRef,
+      location: { directory },
+      permissions: ruleset,
+      metadata: { [METADATA_KEY]: metadata },
+    });
+    if (system) {
+      // v2 prompts have no system field; a durable instruction entry is the
+      // supported way to attach the agent definition to the session.
+      await oc.setInstructions(session.id, "claude-agent", system).catch(() => undefined);
+    }
     const job = new Job(
       session.id,
       opts.description,
       directory,
       model,
       mode,
-      prompt,
       ruleset,
       worktree,
       opts.cwd,
     );
     job.maxTurns = opts.maxTurns ?? def?.maxTurns;
+    job.schema = opts.schema;
     this.jobs.set(job.id, job);
     this.owners.set(job.id, job);
     await this.send(job, opts.prompt);
     return job;
+  }
+
+  /**
+   * opencode v2 accepts an unknown agent name at session creation and only
+   * fails when the model is called, so check up front when the agent list is
+   * available. A fresh server briefly reports no agents while it boots.
+   */
+  private async assertAgentExists(
+    oc: OpencodeClient,
+    directory: string,
+    agent: string,
+  ): Promise<void> {
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const agents = await oc.agents(directory).catch(() => []);
+      if (agents.length > 0) {
+        if (!agents.some((a) => a.id === agent)) {
+          const names = agents
+            .filter((a) => !a.hidden)
+            .map((a) => a.id)
+            .join(", ");
+          throw new Error(`unknown opencode agent "${agent}" (available: ${names})`);
+        }
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
   }
 
   /**
@@ -245,42 +325,46 @@ export class Runner {
     } catch {
       throw new Error(`unknown agent ${agentId}`);
     }
-    const mode = this.config.defaultPermissionMode;
+    const meta = (session.metadata?.[METADATA_KEY] ?? {}) as JobMetadata;
+    const mode = meta.permissionMode ?? this.config.defaultPermissionMode;
+    const directory = session.location.directory;
     const ruleset = buildRuleset({
       mode,
-      claude: await loadClaudePermissions(session.directory),
-      isolated: false,
+      claude: await loadClaudePermissions(meta.worktree?.repoRoot ?? directory),
+      isolated: Boolean(meta.worktree),
       disallowedTools: ALWAYS_DISABLED,
     });
     const job = new Job(
       session.id,
-      session.title,
-      session.directory,
-      this.config.defaultModel,
+      meta.description ?? session.title ?? "adopted agent",
+      directory,
+      meta.model ?? formatModel(session.model) ?? this.config.defaultModel,
       mode,
-      {
-        model: parseModel(this.config.defaultModel),
-        agent: "general",
-      },
       ruleset,
+      meta.worktree,
+      meta.repoCwd,
     );
     this.jobs.set(job.id, job);
     this.owners.set(job.id, job);
-    await this.settleAdopted(oc, job);
+    await this.settleAdopted(oc, job, session);
     return job;
   }
 
   /**
-   * Finishes an adopted job from its stored messages: a final assistant message that completed
-   * normally goes through the normal completion path, anything else (unfinished or unanswered)
-   * finished as stopped with an interruption error, since the server running it is gone.
+   * Finishes an adopted job from its stored messages: a run that ended
+   * normally goes through the normal completion path, anything else
+   * (unfinished or unanswered) finishes as stopped with an interruption
+   * error, since the server that was running it is gone.
    */
-  private async settleAdopted(oc: OpencodeClient, job: Job): Promise<void> {
-    const messages = await oc.recentMessages(job.directory, job.id).catch(() => []);
+  private async settleAdopted(oc: OpencodeClient, job: Job, session: SessionInfo): Promise<void> {
+    const messages = await oc.recentMessages(job.id).catch(() => []);
+    job.turns = messages.filter((m) => m.type === "assistant").length;
     const last = messages.at(-1);
-    const completed = last?.info.role === "assistant" && Boolean(last.info.time?.completed);
-    if (!completed) job.stopped = true;
-    await this.complete(job, completed ? undefined : INTERRUPTED, messages);
+    const settled =
+      last?.type === "idle" ||
+      (last?.type === "assistant" && Boolean(last.time.completed || last.error));
+    if (!settled) job.stopped = true;
+    await this.complete(job, settled ? undefined : INTERRUPTED, messages, session);
   }
 
   /** Resumes an agent with a new message, keeping its full history (SendMessage parity). */
@@ -291,14 +375,19 @@ export class Runner {
     }
     if (job.worktree && !job.result?.worktree?.kept) {
       // The worktree was cleaned up because it had no changes; give the agent a fresh one.
+      // basename(), not split("/"): Windows paths use backslashes.
       job.worktree = await createWorktree(
         job.repoCwd ?? job.worktree.repoRoot,
-        job.worktree.path.split("/").pop()!,
+        basename(job.worktree.path),
       );
       job.directory = job.worktree.cwd;
     }
     job.reset();
     job.maxTurns = maxTurns ?? job.maxTurns;
+    // Re-apply the ruleset: an adopted session may carry rules from an older
+    // MCP process (or an older opencode) that no longer match this mode.
+    const oc = await this.client();
+    await oc.setPermissions(job.id, job.ruleset).catch(() => undefined);
     await this.send(job, message);
     return job;
   }
@@ -309,10 +398,7 @@ export class Runner {
     job.promptedAt = Date.now() - 1_000;
     this.ensurePoller();
     try {
-      await oc.promptAsync(job.directory, job.id, {
-        ...job.prompt,
-        parts: [{ type: "text", text }],
-      });
+      await oc.prompt(job.id, job.schema ? withSchemaInstruction(text, job.schema) : text);
     } catch (err) {
       await this.complete(job, (err as Error).message);
     }
@@ -322,7 +408,7 @@ export class Runner {
     const job = await this.adopt(agentId);
     if (job.status === "running") {
       job.stopped = true;
-      await (await this.client()).abort(job.directory, job.id);
+      await (await this.client()).interrupt(job.id).catch(() => undefined);
       await this.complete(job);
     }
     return job;
@@ -330,19 +416,13 @@ export class Runner {
 
   /**
    * Turns Claude-style tool allow/deny lists into opencode permissions to deny outright.
-   * opencode hides a tool whose permission is denied for every pattern. (The per-prompt
-   * `tools` map is not used: it is deprecated and replaces the session's permission rules
-   * instead of merging, see opencode#35647 and #17607.)
+   * opencode hides a tool whose permission is denied for every resource.
    */
-  private async deniedPermissions(
-    oc: OpencodeClient,
-    directory: string,
-    lists: { allow?: string[]; deny: string[] },
-  ): Promise<string[]> {
+  private deniedPermissions(lists: { allow?: string[]; deny: string[] }): string[] {
     const denied = new Set([...toOpencodeTools(lists.deny), ...ALWAYS_DISABLED].map(permissionOf));
     if (lists.allow?.length) {
       const allowed = new Set(toOpencodeTools(lists.allow).map(permissionOf));
-      for (const id of await oc.toolIds(directory)) {
+      for (const id of KNOWN_TOOL_IDS) {
         const perm = permissionOf(id);
         if (!allowed.has(perm)) denied.add(perm);
       }
@@ -353,78 +433,105 @@ export class Runner {
   // ---- event handling -------------------------------------------------------------------
 
   handleEvent(event: OpencodeEvent): void {
-    const props = event.properties;
+    const data = event.data;
     switch (event.type) {
-      case "session.created":
-      case "session.updated": {
-        const info = props.info as { id?: string; parentID?: string } | undefined;
-        const parent = info?.parentID && this.owners.get(info.parentID);
-        if (info?.id && parent) this.owners.set(info.id, parent);
+      case "session.created": {
+        const parentID = data.parentID as string | undefined;
+        const sessionID = data.sessionID as string | undefined;
+        const parent = parentID && this.owners.get(parentID);
+        if (sessionID && parent) this.owners.set(sessionID, parent);
         return;
       }
       case "permission.asked":
-        void this.handlePermission(props as unknown as PermissionRequest & { sessionID: string });
+        void this.handlePermission(data as unknown as PermissionRequest);
         return;
-      case "message.part.updated":
-        this.handlePart(props as { sessionID: string; part: MessageWithParts["parts"][number] });
-        return;
-      case "session.error": {
-        const job = this.owners.get(props.sessionID as string);
-        const err = props.error as { name?: string; data?: { message?: string } } | undefined;
-        if (job && job.id === props.sessionID && err && err.name !== "MessageAbortedError") {
-          const message = err.data?.message ?? err.name ?? "unknown error";
-          job.lastError = /model not found/i.test(message)
-            ? `${message.split("\n")[0]} Check the model name (\`opencode models\` lists them) and that its provider is logged in (\`opencode auth login\`).`
-            : message;
+      case "form.created": {
+        // A `question` tool call (or any form) blocks the session until it is
+        // answered or dismissed. Subagents cannot ask the user, and the
+        // question tool is denied by default; if a form still appears,
+        // dismiss it so the run cannot hang forever.
+        const form = data.form as { id?: string; sessionID?: string } | undefined;
+        const job = form?.sessionID && this.owners.get(form.sessionID);
+        if (form?.id && form.sessionID && job && !this.handledForms.has(form.id)) {
+          this.handledForms.add(form.id);
+          job.onProgress?.("dismissed a question from the agent (subagents cannot ask the user)");
+          void this.client()
+            .then((oc) => oc.cancelForm(form.sessionID!, form.id!))
+            .catch(() => undefined);
         }
         return;
       }
-      case "session.idle":
-        this.maybeComplete(props.sessionID as string);
-        return;
-      case "session.status": {
-        const status = props.status as SessionStatus | undefined;
-        if (status?.type === "idle") this.maybeComplete(props.sessionID as string);
-        if (status?.type === "retry") this.handleRetry(props.sessionID as string, status);
+      case "session.tool.input.started": {
+        const job = this.owners.get(data.sessionID as string);
+        if (job && typeof data.id === "string" && typeof data.name === "string") {
+          job.toolNames.set(data.id, data.name);
+        }
         return;
       }
+      case "session.tool.called": {
+        const job = this.owners.get(data.sessionID as string);
+        if (!job || job.status !== "running") return;
+        const name = job.toolNames.get(data.id as string) ?? "tool";
+        const detail = summarizeInput(data.input as Record<string, unknown> | undefined);
+        job.onProgress?.(`${name}${detail ? `: ${detail}` : ""}`);
+        return;
+      }
+      case "session.tool.failed": {
+        const job = this.owners.get(data.sessionID as string);
+        if (!job || job.status !== "running") return;
+        const name = job.toolNames.get(data.id as string) ?? "tool";
+        job.onProgress?.(`${name} (failed)`);
+        return;
+      }
+      case "session.step.ended":
+      case "session.step.failed": {
+        const job = this.jobs.get(data.sessionID as string);
+        if (!job || job.status !== "running") return;
+        const key = `${data.assistantMessageID as string}:${event.type}`;
+        if (job.seenSteps.has(key)) return;
+        job.seenSteps.add(key);
+        if (event.type === "session.step.ended") {
+          job.turns++;
+          if (job.maxTurns && job.turns >= job.maxTurns && !job.hitMaxTurns) {
+            job.hitMaxTurns = true;
+            void this.client()
+              .then((oc) => oc.interrupt(job.id))
+              .catch(() => undefined);
+          }
+        }
+        return;
+      }
+      case "session.retry.scheduled": {
+        const error = data.error as StructuredError | undefined;
+        this.handleRetry(data.sessionID as string, {
+          attempt: data.attempt as number | undefined,
+          at: data.at as number | undefined,
+          message: error?.message ?? "provider error",
+        });
+        return;
+      }
+      case "session.execution.failed": {
+        const job = this.jobs.get(data.sessionID as string);
+        const error = data.error as StructuredError | undefined;
+        if (job && error) job.lastError = describeError(error);
+        this.maybeComplete(data.sessionID as string);
+        return;
+      }
+      case "session.execution.succeeded":
+      case "session.execution.interrupted":
+        this.maybeComplete(data.sessionID as string);
+        return;
     }
   }
 
-  /** Called after the event stream (re)connects: pick up prompts and completions we missed. */
+  /** Called after the event stream (re)connects: pick up completions we missed. */
   async resync(): Promise<void> {
     for (const job of this.list()) {
       if (job.status === "running") this.maybeComplete(job.id);
     }
   }
 
-  private handlePart(props: { sessionID: string; part: MessageWithParts["parts"][number] }): void {
-    const job = this.owners.get(props.sessionID);
-    if (!job || job.status !== "running") return;
-    const part = props.part;
-    if (part.type === "step-finish" && props.sessionID === job.id) {
-      if (job.seenParts.has(part.id)) return;
-      job.seenParts.add(part.id);
-      job.turns++;
-      if (job.maxTurns && job.turns >= job.maxTurns && !job.hitMaxTurns) {
-        job.hitMaxTurns = true;
-        void this.client().then((oc) => oc.abort(job.directory, job.id));
-      }
-      return;
-    }
-    if (part.type === "tool" && part.state) {
-      const key = `${part.id}:${part.state.status}`;
-      if (job.seenParts.has(key)) return;
-      if (part.state.status !== "running" && part.state.status !== "error") return;
-      job.seenParts.add(key);
-      const detail = part.state.title || summarizeInput(part.state.input);
-      job.onProgress?.(
-        `${part.tool}${detail ? `: ${detail}` : ""}${part.state.status === "error" ? " (failed)" : ""}`,
-      );
-    }
-  }
-
-  private async handlePermission(req: PermissionRequest & { sessionID: string }): Promise<void> {
+  private async handlePermission(req: PermissionRequest): Promise<void> {
     const job = this.owners.get(req.sessionID);
     if (!job || this.handledPermissions.has(req.id)) return;
     this.handledPermissions.add(req.id);
@@ -440,15 +547,16 @@ export class Runner {
     try {
       await (
         await this.client()
-      ).replyPermission(job.directory, req.id, reply.reply, reply.message);
+      ).replyPermission(req.sessionID, req.id, reply.reply, reply.message);
     } catch {
-      // The request may already be gone (session aborted); nothing to do.
+      // The request may already be gone (session interrupted); nothing to do.
     }
   }
 
   private ensurePoller(): void {
     if (this.poller) return;
-    // Safety net for missed idle events: SSE can drop between reconnects.
+    // Safety net for missed execution events: the v2 event stream is volatile
+    // and drops events while disconnected.
     this.poller = setInterval(() => {
       const running = this.list().filter((j) => j.status === "running");
       if (!running.length) {
@@ -468,23 +576,19 @@ export class Runner {
     void (async () => {
       try {
         const oc = await this.client();
-        const busy = (await oc.status(job.directory))[job.id];
-        if (busy?.type === "retry") {
-          this.finalizing.delete(job.id);
-          this.handleRetry(job.id, busy);
-          return;
-        }
-        if (busy && busy.type !== "idle") return;
+        if ((await oc.activeSessions()).has(job.id)) return;
         const messages = await this.runMessages(oc, job);
         const last = messages.at(-1);
         const settled =
-          last?.info.role === "assistant" && (last.info.time?.completed || last.info.error);
-        // opencode reports errors raised before the model answers (unknown model, provider not
-        // logged in) only as session.error and then goes idle without an assistant message.
+          last?.type === "idle" ||
+          (last?.type === "assistant" && Boolean(last.time.completed || last.error));
+        // Errors raised before the model answers (unknown model, provider not
+        // logged in) end the run with an idle marker and no assistant message;
+        // job.lastError carries them from the execution.failed event.
         if (!settled && !job.stopped && !job.lastError) return;
         await this.complete(job, undefined, messages);
       } catch {
-        // Retry on the next idle event or poll.
+        // Retry on the next execution event or poll.
       } finally {
         this.finalizing.delete(job.id);
       }
@@ -496,14 +600,17 @@ export class Runner {
    * asks. Short backoffs are reported as progress; errors that need the user (an exhausted
    * subscription limit) or a long backoff fail the run so the caller can fall back.
    */
-  private handleRetry(sessionID: string, status: Extract<SessionStatus, { type: "retry" }>): void {
+  private handleRetry(
+    sessionID: string,
+    retry: { attempt?: number; at?: number; message: string },
+  ): void {
     const job = this.jobs.get(sessionID);
     if (!job || job.status !== "running" || job.stopped || this.finalizing.has(job.id)) return;
-    const message = status.message ?? "provider error";
-    const backoff = (status.next ?? 0) - Date.now();
-    if (!status.action?.reason && backoff <= MAX_RETRY_BACKOFF_MS) {
+    const backoff = (retry.at ?? 0) - Date.now();
+    const needsUser = /limit|quota|usage|billing|subscription/i.test(retry.message);
+    if (!needsUser && backoff <= MAX_RETRY_BACKOFF_MS) {
       job.onProgress?.(
-        `retrying after a provider error (attempt ${status.attempt ?? 1}): ${message}`,
+        `retrying after a provider error (attempt ${retry.attempt ?? 1}): ${retry.message}`,
       );
       return;
     }
@@ -511,10 +618,10 @@ export class Runner {
     void (async () => {
       try {
         const oc = await this.client();
-        await oc.abort(job.directory, job.id).catch(() => undefined);
+        await oc.interrupt(job.id).catch(() => undefined);
         await this.complete(
           job,
-          `The model provider is unavailable: ${message}. Retry later or use a native subagent.`,
+          `The model provider is unavailable: ${retry.message}. Retry later or use a native subagent.`,
         );
       } finally {
         this.finalizing.delete(job.id);
@@ -522,40 +629,79 @@ export class Runner {
     })();
   }
 
-  private async runMessages(oc: OpencodeClient, job: Job): Promise<MessageWithParts[]> {
-    const recent = await oc.recentMessages(job.directory, job.id);
-    return recent.filter((m) => (m.info.time?.created ?? 0) >= job.promptedAt);
+  private async runMessages(oc: OpencodeClient, job: Job): Promise<SessionMessage[]> {
+    const recent = await oc.recentMessages(job.id);
+    return recent.filter((m) => m.time.created >= job.promptedAt);
   }
 
-  private async complete(job: Job, failure?: string, messages?: MessageWithParts[]): Promise<void> {
+  private async complete(
+    job: Job,
+    failure?: string,
+    messages?: SessionMessage[],
+    session?: SessionInfo,
+  ): Promise<void> {
     if (job.status !== "running") return;
     const oc = await this.client();
     messages ??= await this.runMessages(oc, job).catch(() => []);
-    const assistant = messages.filter((m) => m.info.role === "assistant");
-    const total = await oc
-      .getSession(job.id)
-      .then(sessionUsage)
-      .catch(() => job.usageBase);
+    const assistant = messages.filter((m) => m.type === "assistant");
+    const total = session
+      ? sessionUsage(session)
+      : await oc
+          .getSession(job.id)
+          .then(sessionUsage)
+          .catch(() => job.usageBase);
     const usage = Object.fromEntries(
       Object.entries(total).map(([k, v]) => [k, v - job.usageBase[k as keyof Usage]]),
     ) as unknown as Usage;
     let text = "";
     for (const m of assistant.toReversed()) {
-      text = m.parts
-        .filter((p) => p.type === "text" && !p.synthetic && p.text)
-        .map((p) => p.text)
+      text = (m.content ?? [])
+        .filter((c) => c.type === "text" && c.text)
+        .map((c) => (c as { text: string }).text)
         .join("\n")
         .trim();
       if (text) break;
     }
-    const last = assistant.at(-1)?.info;
-    const structured = assistant.toReversed().find((m) => m.info.structured !== undefined)
-      ?.info.structured;
-    const aborted = last?.error?.name === "MessageAbortedError";
+    const lastAssistant = assistant.at(-1);
+    const idle = messages.filter((m) => m.type === "idle").at(-1);
+    const aborted = idle?.outcome === "interrupted" || lastAssistant?.error?.type === "aborted";
     const errorText =
       failure ??
-      (aborted ? undefined : (last?.error?.data?.message ?? last?.error?.name)) ??
-      job.lastError;
+      (aborted
+        ? undefined
+        : (idle?.error && describeError(idle.error)) ||
+          (lastAssistant?.error && describeError(lastAssistant.error)) ||
+          job.lastError);
+
+    // Structured output: opencode v2 dropped the native json_schema format,
+    // so the schema rides in the prompt and the answer is parsed/validated
+    // here, with one repair turn when it does not match.
+    let structured: unknown;
+    let schemaError: string | undefined;
+    if (job.schema && text && !job.stopped && !job.hitMaxTurns) {
+      const checked = checkStructured(text, job.schema);
+      if (checked.ok) {
+        structured = checked.value;
+      } else if (!job.schemaRetryUsed && !errorText) {
+        job.schemaRetryUsed = true;
+        job.onProgress?.("answer did not match the output schema; asking for a correction");
+        try {
+          await oc.prompt(
+            job.id,
+            `Your previous answer did not satisfy the required JSON Schema (${checked.error}). ` +
+              "Reply with ONLY a JSON value that satisfies this schema, with no other text:\n" +
+              JSON.stringify(job.schema),
+          );
+          this.ensurePoller();
+          return; // The repair turn completes through the normal event/poll path.
+        } catch {
+          schemaError = checked.error;
+        }
+      } else {
+        structured = checked.value;
+        schemaError = checked.error;
+      }
+    }
 
     const status: JobStatus = job.stopped
       ? "stopped"
@@ -584,10 +730,10 @@ export class Runner {
       status,
       text,
       ...(structured !== undefined && { structured }),
-      ...(errorText && { error: errorText }),
+      ...((errorText ?? schemaError) && { error: errorText ?? schemaError }),
       turns: job.turns,
       usage,
-      model: last?.providerID && last.modelID ? `${last.providerID}/${last.modelID}` : job.model,
+      model: formatModel(lastAssistant?.model) ?? job.model,
       durationMs: Date.now() - job.startedAt,
       ...(worktree && { worktree }),
       ...(fullOutputPath && { fullOutputPath }),
@@ -610,8 +756,26 @@ function sessionUsage(s: SessionInfo): Usage {
   };
 }
 
-/** opencode checks all file-mutating tools against the single `edit` permission. */
-const EDIT_TOOL_IDS = new Set(["edit", "write", "apply_patch", "multiedit", "patch"]);
+function formatModel(model: ModelRef | undefined): string | undefined {
+  if (!model) return undefined;
+  return `${model.providerID}/${model.id}${model.variant && model.variant !== "default" ? `#${model.variant}` : ""}`;
+}
+
+/** Adds a model/provider hint to errors that usually mean a bad model name or missing login. */
+export function describeError(error: StructuredError): string {
+  const message = error.message.split("\n")[0]!;
+  if (
+    /model unavailable|model not found|no-route|provider|credential|auth|login/i.test(
+      `${error.type} ${message}`,
+    )
+  ) {
+    return `${message}. Check the model name (\`opencode models\` lists them) and that its provider is logged in (\`opencode auth login\`).`;
+  }
+  return message;
+}
+
+/** opencode checks file-mutating tools against the single `edit` permission. */
+const EDIT_TOOL_IDS = new Set(["edit", "write"]);
 
 function permissionOf(toolId: string): string {
   return EDIT_TOOL_IDS.has(toolId) ? "edit" : toolId;
@@ -619,9 +783,80 @@ function permissionOf(toolId: string): string {
 
 function summarizeInput(input: Record<string, unknown> | undefined): string {
   if (!input) return "";
-  for (const key of ["command", "filePath", "path", "pattern", "url", "query", "description"]) {
+  for (const key of ["command", "path", "filePath", "pattern", "url", "query", "description"]) {
     const v = input[key];
     if (typeof v === "string" && v) return v.length > 120 ? `${v.slice(0, 117)}...` : v;
   }
   return "";
+}
+
+function withSchemaInstruction(text: string, schema: Record<string, unknown>): string {
+  return (
+    `${text}\n\nWhen you are done, your final answer must be ONLY a JSON value ` +
+    `satisfying this JSON Schema, with no other text:\n${JSON.stringify(schema)}`
+  );
+}
+
+const ajv = new Ajv2020({ strict: false, allErrors: true });
+
+/** Extracts a JSON value from the answer text and validates it against the schema. */
+export function checkStructured(
+  text: string,
+  schema: Record<string, unknown>,
+): { ok: true; value: unknown } | { ok: false; value?: unknown; error: string } {
+  const value = extractJson(text);
+  if (value === undefined) return { ok: false, error: "no JSON value found in the answer" };
+  let validate;
+  try {
+    validate = ajv.compile(schema);
+  } catch {
+    // An uncompilable schema is the caller's bug; return the parsed value as-is.
+    return { ok: true, value };
+  }
+  if (validate(value)) return { ok: true, value };
+  const errors = (validate.errors ?? [])
+    .slice(0, 5)
+    .map((e) => `${e.instancePath || "/"} ${e.message ?? "is invalid"}`)
+    .join("; ");
+  return { ok: false, value, error: errors || "schema validation failed" };
+}
+
+/** Finds the first balanced JSON object/array in the text (fences and prose tolerated). */
+export function extractJson(text: string): unknown {
+  const trimmed = text
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "");
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    // Fall through to scanning.
+  }
+  for (let i = 0; i < trimmed.length; i++) {
+    const open = trimmed[i];
+    if (open !== "{" && open !== "[") continue;
+    const close = open === "{" ? "}" : "]";
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let j = i; j < trimmed.length; j++) {
+      const ch = trimmed[j]!;
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === open) depth++;
+      else if (ch === close && --depth === 0) {
+        try {
+          return JSON.parse(trimmed.slice(i, j + 1));
+        } catch {
+          break;
+        }
+      }
+    }
+  }
+  return undefined;
 }

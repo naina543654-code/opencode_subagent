@@ -2,11 +2,15 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-/** opencode permission rule; later rules take precedence over earlier ones. */
+/**
+ * opencode v2 permission rule; later rules take precedence over earlier ones.
+ * `action` is the tool/permission name (`shell`, `edit`, `read`, …) and
+ * `resource` is the glob it applies to (a command, a path, a URL, …).
+ */
 export interface PermissionRule {
-  permission: string;
-  pattern: string;
-  action: "allow" | "ask" | "deny";
+  action: string;
+  resource: string;
+  effect: "allow" | "ask" | "deny";
 }
 
 /** Mirrors Claude Code's permission modes. */
@@ -30,53 +34,93 @@ const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 
 /**
  * Translates one Claude Code permission entry (e.g. `Bash(git push:*)`, `Read(./.env)`)
- * into opencode rules. Entries without an opencode equivalent (MCP tools etc.) yield [].
+ * into opencode v2 rules. Entries without an opencode equivalent (MCP tools etc.) yield [].
  */
 export function translateClaudeRule(
   entry: string,
-  action: PermissionRule["action"],
+  effect: PermissionRule["effect"],
 ): PermissionRule[] {
   const match = /^([A-Za-z]+)(?:\((.*)\))?$/.exec(entry.trim());
   if (!match) return [];
   const tool = match[1]!;
   const spec = match[2];
 
-  if (tool === "Bash") {
-    return [{ permission: "bash", pattern: bashPattern(spec), action }];
+  // Claude Code's shell tool is Bash on POSIX and PowerShell on native Windows;
+  // both run through opencode's single `shell` tool.
+  if (tool === "Bash" || tool === "PowerShell") {
+    return [{ action: "shell", resource: shellPattern(spec), effect }];
   }
   if (EDIT_TOOLS.has(tool)) {
-    return [{ permission: "edit", pattern: pathPattern(spec), action }];
+    return pathRules("edit", spec, effect);
   }
   if (tool === "Read") {
-    return [{ permission: "read", pattern: pathPattern(spec), action }];
+    return pathRules("read", spec, effect);
+  }
+  if (tool === "Glob") {
+    return pathRules("glob", spec, effect);
+  }
+  if (tool === "Grep") {
+    return pathRules("grep", spec, effect);
   }
   if (tool === "WebFetch") {
     const domain = spec?.startsWith("domain:") ? spec.slice("domain:".length) : undefined;
-    return [{ permission: "webfetch", pattern: domain ? `*${domain}*` : "*", action }];
+    return [{ action: "webfetch", resource: domain ? `*${domain}*` : "*", effect }];
   }
   if (tool === "WebSearch") {
-    return [{ permission: "websearch", pattern: "*", action }];
+    return [{ action: "websearch", resource: "*", effect }];
+  }
+  if (tool === "Agent" || tool === "Task") {
+    return [{ action: "subagent", resource: "*", effect }];
+  }
+  if (tool === "Skill") {
+    return [{ action: "skill", resource: spec || "*", effect }];
+  }
+  if (tool === "AskUserQuestion") {
+    return [{ action: "question", resource: "*", effect }];
   }
   return [];
 }
 
-function bashPattern(spec: string | undefined): string {
+function shellPattern(spec: string | undefined): string {
   if (!spec || spec === "*") return "*";
   // Claude's legacy prefix syntax `cmd:*` means "cmd followed by anything".
   if (spec.endsWith(":*")) return `${spec.slice(0, -2)} *`;
   return spec;
 }
 
+/**
+ * Path rules are emitted with forward slashes, plus a backslash twin when the
+ * pattern contains a separator: on Windows opencode may report resources with
+ * either separator, and a glob written with one does not match the other.
+ */
+function pathRules(
+  action: string,
+  spec: string | undefined,
+  effect: PermissionRule["effect"],
+): PermissionRule[] {
+  const pattern = pathPattern(spec);
+  const rules: PermissionRule[] = [{ action, resource: pattern, effect }];
+  if (pattern.includes("/")) {
+    rules.push({ action, resource: pattern.replaceAll("/", "\\"), effect });
+  }
+  return rules;
+}
+
 function pathPattern(spec: string | undefined): string {
   if (!spec || spec === "*" || spec === "**") return "*";
-  if (spec.startsWith("//")) return spec.slice(1);
-  if (spec.startsWith("~/")) return join(homedir(), spec.slice(2));
-  if (spec.startsWith("./")) return spec.slice(2);
-  return spec;
+  // Claude writes Windows paths with backslashes (`.\src\**`, `C:\work\**`);
+  // normalize to forward slashes first (the backslash twin is added by pathRules).
+  const normalized = spec.replaceAll("\\", "/");
+  if (normalized.startsWith("//")) return normalized.slice(1);
+  if (normalized.startsWith("~/")) {
+    return join(homedir(), normalized.slice(2)).replaceAll("\\", "/");
+  }
+  if (normalized.startsWith("./")) return normalized.slice(2);
+  return normalized;
 }
 
 /**
- * Destructive or hard-to-undo bash commands that must ask even in `auto` mode.
+ * Destructive or hard-to-undo shell commands that must ask even in `auto` mode.
  *
  * opencode matches these glob-like patterns against the command string with
  * `*` = any characters and `?` = one character, anchored at both ends, and the
@@ -84,8 +128,12 @@ function pathPattern(spec: string | undefined): string {
  * before the user's Claude allow rules, so an explicit user allow (e.g.
  * `Bash(git push:*)`) still overrides them. Patterns are intentionally broader
  * than the exact invocations we care about; a false positive only prompts.
+ *
+ * The Windows section covers PowerShell and cmd.exe, which is what opencode's
+ * shell tool runs on native Windows. PowerShell is case-insensitive, so the
+ * common cmdlets appear in both cases.
  */
-export const AUTO_MODE_DANGEROUS_BASH_PATTERNS: readonly string[] = [
+export const AUTO_MODE_DANGEROUS_SHELL_PATTERNS: readonly string[] = [
   // Recursive and/or forced deletes.
   "rm -rf*",
   "rm -fr*",
@@ -98,6 +146,8 @@ export const AUTO_MODE_DANGEROUS_BASH_PATTERNS: readonly string[] = [
   "rm -R *",
   "rm * -rf*",
   "rm * -fr*",
+  "*&& rm -rf*",
+  "*; rm -rf*",
   // Force pushes, including flags placed after the remote.
   "git push -f*",
   "git push *--force*",
@@ -133,49 +183,85 @@ export const AUTO_MODE_DANGEROUS_BASH_PATTERNS: readonly string[] = [
   // Publishing packages.
   "npm publish*",
   "pnpm publish*",
+  // --- Windows: PowerShell recursive/forced deletes and disk commands. ---
+  "Remove-Item*-Recurse*",
+  "Remove-Item*-Force*",
+  "remove-item*-recurse*",
+  "remove-item*-force*",
+  "*Remove-Item*-Recurse*",
+  "*remove-item*-recurse*",
+  "Clear-RecycleBin*",
+  "Format-Volume*",
+  "format-volume*",
+  "Initialize-Disk*",
+  "Clear-Disk*",
+  "diskpart*",
+  // Windows: cmd.exe recursive deletes and formatting.
+  "rmdir /s*",
+  "rd /s*",
+  "del /s*",
+  "del /q*",
+  "erase /s*",
+  "format *",
+  // Windows: registry, execution policy, power, and download-and-run.
+  "reg delete*",
+  "Set-ExecutionPolicy*",
+  "set-executionpolicy*",
+  "Stop-Computer*",
+  "Restart-Computer*",
+  "shutdown*",
+  "Invoke-Expression*",
+  "invoke-expression*",
+  "iex *",
+  "*| iex*",
+  "*|iex*",
+  "curl * | powershell*",
+  "curl * | pwsh*",
+  "iwr * | iex*",
+  "irm * | iex*",
 ];
 
 /** Baseline rules for a mode, before the user's Claude allow/ask/deny lists are applied. */
 export function modeBaseline(mode: PermissionMode): PermissionRule[] {
-  const all = (action: PermissionRule["action"]): PermissionRule => ({
-    permission: "*",
-    pattern: "*",
-    action,
+  const all = (effect: PermissionRule["effect"]): PermissionRule => ({
+    action: "*",
+    resource: "*",
+    effect,
   });
   switch (mode) {
     case "bypassPermissions":
       return [all("allow")];
     case "auto":
       // No classifier exists on the opencode side; auto approximates to "allow unless a
-      // Claude ask/deny rule says otherwise". Only destructive bash commands ask (paths
+      // Claude ask/deny rule says otherwise". Only destructive shell commands ask (paths
       // outside the project are allowed); user allow rules appended later override them.
       return [
         all("allow"),
-        ...AUTO_MODE_DANGEROUS_BASH_PATTERNS.map((pattern): PermissionRule => ({
-          permission: "bash",
-          pattern,
-          action: "ask",
+        ...AUTO_MODE_DANGEROUS_SHELL_PATTERNS.map((resource): PermissionRule => ({
+          action: "shell",
+          resource,
+          effect: "ask",
         })),
       ];
     case "acceptEdits":
       return [
         all("allow"),
-        { permission: "bash", pattern: "*", action: "ask" },
-        { permission: "external_directory", pattern: "*", action: "ask" },
+        { action: "shell", resource: "*", effect: "ask" },
+        { action: "external_directory", resource: "*", effect: "ask" },
       ];
     case "default":
       return [
         all("allow"),
-        { permission: "edit", pattern: "*", action: "ask" },
-        { permission: "bash", pattern: "*", action: "ask" },
-        { permission: "external_directory", pattern: "*", action: "ask" },
+        { action: "edit", resource: "*", effect: "ask" },
+        { action: "shell", resource: "*", effect: "ask" },
+        { action: "external_directory", resource: "*", effect: "ask" },
       ];
     case "plan":
       return [
         all("allow"),
-        { permission: "edit", pattern: "*", action: "deny" },
-        { permission: "bash", pattern: "*", action: "deny" },
-        { permission: "external_directory", pattern: "*", action: "deny" },
+        { action: "edit", resource: "*", effect: "deny" },
+        { action: "shell", resource: "*", effect: "deny" },
+        { action: "external_directory", resource: "*", effect: "deny" },
       ];
   }
 }
@@ -203,10 +289,10 @@ export function buildRuleset(opts: BuildRulesetOptions): PermissionRule[] {
   }
   rules.push(...opts.claude.deny.flatMap((e) => translateClaudeRule(e, "deny")));
   for (const tool of opts.disallowedTools ?? []) {
-    rules.push({ permission: tool, pattern: "*", action: "deny" });
+    rules.push({ action: tool, resource: "*", effect: "deny" });
   }
   if (opts.isolated) {
-    rules.push({ permission: "external_directory", pattern: "*", action: "deny" });
+    rules.push({ action: "external_directory", resource: "*", effect: "deny" });
   }
   return rules;
 }

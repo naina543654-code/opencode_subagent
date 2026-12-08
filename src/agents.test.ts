@@ -40,12 +40,16 @@ describe("toDefinition", () => {
 });
 
 describe("toOpencodeTools", () => {
-  it("maps Claude names and passes opencode ids through", () => {
-    expect(toOpencodeTools(["Edit", "Bash(git *)", "lsp"])).toEqual([
-      "edit",
-      "apply_patch",
-      "bash",
-      "lsp",
+  it("maps Claude names to v2 ids and passes opencode ids through", () => {
+    expect(toOpencodeTools(["Edit", "Bash(git *)", "shell"])).toEqual(["edit", "shell"]);
+    expect(toOpencodeTools(["Agent", "Write", "PowerShell"])).toEqual([
+      "subagent",
+      "write",
+      "shell",
     ]);
+  });
+
+  it("maps legacy v1 tool ids to their v2 names", () => {
+    expect(toOpencodeTools(["bash", "task", "apply_patch"])).toEqual(["shell", "subagent", "edit"]);
   });
 });

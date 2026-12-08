@@ -4,7 +4,7 @@ import { loadConfig } from "./config.js";
 import { reapOrphans } from "./opencode/server.js";
 import { createServer } from "./server.js";
 
-reapOrphans();
+reapOrphans().catch(() => undefined);
 
 const config = await loadConfig();
 const { mcp, shutdown } = createServer(config);
