@@ -28,6 +28,7 @@
     "!dist/**/*.test.*",
     "!dist/**/*.map",
     "scripts/launch.mjs",
+    "skills",
     "README.md",
     "LICENSE"
   ],
@@ -43,7 +44,8 @@
     "check": "pnpm format:check && pnpm lint && pnpm typecheck && pnpm test",
     "smoke": "pnpm build && tsx scripts/smoke.ts",
     "prepublishOnly": "pnpm check && pnpm build",
-    "check:versions": "tsx scripts/check-versions.ts"
+    "check:versions": "tsx scripts/check-versions.ts",
+    "prepare": "tsc -p tsconfig.json && node -e \"require('node:fs').chmodSync('dist/index.js',0o755)\""
   },
   "license": "MIT",
   "packageManager": "pnpm@10.34.5",
