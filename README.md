@@ -55,6 +55,16 @@ On native Windows, `npx` is a `.cmd` shim that Claude Code cannot spawn directly
 claude mcp add -s user opencode -- cmd /c npx -y opencode-subagent-mcp@0.2.0
 ```
 
+Until 0.2.0 is published to npm, install from the GitHub archive instead (note:
+`npm install -g github:...` mangles this repo — only `video/` survives — use the
+archive tarball URL):
+
+```powershell
+npm install -g https://github.com/naina543654-code/opencode_subagent/archive/refs/heads/main.tar.gz
+Copy-Item -Recurse -Force $env:APPDATA\npm\node_modules\opencode-subagent-mcp\skills\delegate-to-opencode $env:USERPROFILE\.claude\skills\
+claude mcp add -s user opencode -- node $env:APPDATA\npm\node_modules\opencode-subagent-mcp\dist\index.js
+```
+
 Check it connected with `claude mcp list` (or `/mcp` in a session). User-scope servers are
 stored in `~/.claude.json` (`%USERPROFILE%\.claude.json` on Windows).
 
